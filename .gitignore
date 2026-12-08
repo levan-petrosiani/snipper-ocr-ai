@@ -2,3 +2,4 @@ bin/
 snipper.log
 __pycache__/
 .DS_Store
+runs/

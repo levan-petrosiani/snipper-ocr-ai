@@ -68,7 +68,7 @@ Then, **once**, in *System Settings → Privacy & Security*:
 Tips:
 - It captures **the display your mouse is on**, so move the mouse to the screen with the question.
 - The two taps must be quick (under 0.35 s apart, each under 0.25 s), with nothing else pressed. Normal ⌘C, ⌘V and similar shortcuts never trigger it.
-- Use **⇧ thinking mode** for "select all that apply", negations ("which is NOT…") and anything with a trap. In testing, fast mode fell for a trap option (`172.32.0.0/12` as a private range); thinking mode got it right.
+- Use **⇧ thinking mode** for "select all that apply", negations ("which is NOT…") and anything with a trap. In testing, fast mode fell for a trap option (`172.32.0.0/12` as a private range) and was unreliable on a detailed Cisco "choose three" question. Thinking mode got both right, but can take 30–110 s.
 
 ---
 
@@ -205,7 +205,8 @@ python3 snipper.py examples/quiz.png --think
 | Model, LM Studio URL, context, idle-unload time | `CONFIG` in `snipper.py` | `google/gemma-4-26b-a4b-qat`, `localhost:1234`, 16k context, unload after 3 h idle |
 | Image size / quality | `CONFIG["image_max_side"]`, `jpeg_quality` | 2048 px, 85 |
 | Answer length | `max_tokens`, `max_tokens_thinking` | 1200 / 6000 |
-| Answer format and rules | `SYSTEM_PROMPT` in `snipper.py` | MCQ format: **Q**, **Answer**, one-line reason |
+| Answer format and rules | `SYSTEM_PROMPT` in `snipper.py` | MCQ format: **Q**, **Answer**, one-line reason. Gives exactly N options for "Choose N". Ignores answers already selected or marked on screen. |
+| Run history | `CONFIG["keep_runs"]`, `runs_dir` | Keeps the last 20 runs in `runs/`. `0` stores nothing. |
 | Trigger key | `CFG.keyCode` + `CFG.flag` in `snipper.lua` | `54` + `"cmd"` (right ⌘). Right ⌥ = `61` + `"alt"`, left ⌘ = `55`, left ⌥ = `58` |
 | Tap timing | `CFG.tapMax`, `CFG.gapMax` | 0.25 s, 0.35 s |
 | Overlay width, max height | `CFG.width`, `CFG.maxHeightFrac` | 500 px, 70% of the screen |
@@ -250,6 +251,22 @@ Text-only models (Llama 3.1, Qwen3-8B, gpt-oss, …) **will not work** because t
 | Esc doesn't work in other apps | While the overlay is open, Snipper uses Esc to close it. Close the overlay first. |
 | Mac feels memory-starved | `lms unload --all`, or switch to `gemma-4-12b-qat`. |
 | Hammerspoon console | Menu-bar icon → *Console* shows Lua errors. |
+| An answer is wrong and you want to know why | Open the newest folder in `runs/` (see below). |
+
+### Run history (`runs/`)
+
+Each run saves a folder `runs/<date-time>[-think]/` with:
+
+| File | What it shows |
+|---|---|
+| `screenshot.png` | The full screenshot |
+| `sent.jpg` | The downscaled image the model actually saw |
+| `ocr.txt` | The text Apple Vision read from the screen |
+| `answer.md` | The model's answer |
+| `thinking.txt` | The model's reasoning (thinking mode only) |
+| `run.json` | Model, mode, timings, and any error |
+
+Comparing these files tells you what went wrong. If `ocr.txt` has garbled text, it's a screen-reading problem. If the text is right but the answer is wrong, it's the model's knowledge: try ⇧ thinking mode. Only the last 20 runs are kept.
 
 ---
 
@@ -276,11 +293,12 @@ snipper-ocr/
 ├── uninstall.sh     Remove the Hammerspoon hook
 ├── examples/
 │   └── quiz.png     Sample 4K quiz screenshot for testing
+├── runs/            Last 20 runs: screenshot, OCR, answer (git-ignored)
 └── snipper.log      Debug log (load status + triggers, git-ignored)
 ```
 
 ## Privacy
 
 - Nothing leaves your Mac. OCR runs on-device (Apple Vision), and the model runs in LM Studio on `localhost`.
-- The screenshot is saved to a temp file only while the request runs, then deleted.
+- **The last 20 runs (screenshots, OCR text, answers) are kept in `runs/`** for debugging. They stay on your Mac and are git-ignored. Set `CONFIG["keep_runs"] = 0` in `snipper.py` to store nothing, and delete `runs/` to clear the history.
 - `snipper.log` records only load status and when a double tap fired, never screen content or answers.

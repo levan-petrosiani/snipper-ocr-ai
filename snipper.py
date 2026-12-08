@@ -14,6 +14,7 @@ Stdlib only - no pip install needed.
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,10 @@ CONFIG = {
     "temperature": 0.2,
     "lms": os.path.expanduser("~/.lmstudio/bin/lms"),
     "ocr": os.path.join(HERE, "bin", "ocr"),
+    # Keep the last N runs (screenshot, image sent, OCR text, answer, thinking) in runs/ for debugging.
+    # Set to 0 to store nothing.
+    "keep_runs": 20,
+    "runs_dir": os.path.join(HERE, "runs"),
 }
 
 SYSTEM_PROMPT = """You are a screen assistant. You get a screenshot of the user's screen plus OCR text of it.
@@ -48,14 +53,20 @@ Format for each question (markdown, no preamble, no closing remarks):
 
 Rules:
 - Multiple choice: give the option letter/number AND its text exactly as shown, e.g. "C - Network layer".
-- "Select all" / checkboxes: list every correct option, comma-separated.
+  Only ever answer with options that literally appear on screen - never invent or rephrase an option.
+- "Choose two" / "Choose three" / "Select N": give EXACTLY that many options, comma-separated -
+  count them before answering.
+- "Select all" / checkboxes without a number: list every correct option, comma-separated.
+- IGNORE anything on screen that looks like an existing answer: selected radio buttons, ticked boxes,
+  highlighted options, check/cross marks, "correct"/"incorrect" labels, scores or feedback. They may be
+  the user's own (possibly wrong) choices. Decide every answer independently from your own knowledge.
 - True/false, fill-in-the-blank, numeric: give just the value, then the reason.
 - Code questions: give the answer or the minimal code in a fenced block.
 - Math: show only the key step in the explanation.
 - If you are unsure, still pick the most likely answer and add "(low confidence)".
 - If no question is visible, say in one sentence what is on screen and offer a useful takeaway.
-- The OCR text is exact for characters but may have layout errors; the image is authoritative for layout,
-  checkboxes, highlights and diagrams."""
+- The OCR text is exact for characters but may have layout errors; use the image for layout, code
+  formatting, diagrams and charts."""
 
 
 PRETTY = sys.stdout.isatty() or "--pretty" in sys.argv  # run from a terminal -> human-readable output instead of JSON lines
@@ -113,7 +124,8 @@ def run_ocr(png):
         return ""
 
 
-def to_jpeg_b64(png):
+def to_jpeg(png):
+    """Downscaled JPEG bytes of the screenshot (what the model actually sees)."""
     fd, jpg = tempfile.mkstemp(suffix=".jpg")
     os.close(fd)
     try:
@@ -121,9 +133,33 @@ def to_jpeg_b64(png):
                         "-s", "formatOptions", str(CONFIG["jpeg_quality"]), png, "--out", jpg],
                        capture_output=True, check=True, timeout=20)
         with open(jpg, "rb") as f:
-            return base64.b64encode(f.read()).decode()
+            return f.read()
     finally:
         os.unlink(jpg)
+
+
+# ----------------------------------------------------------------------------- run history
+def new_run_dir(think):
+    if CONFIG["keep_runs"] <= 0:
+        return None
+    root = CONFIG["runs_dir"]
+    d = os.path.join(root, time.strftime("%Y%m%d-%H%M%S") + ("-think" if think else ""))
+    os.makedirs(d, exist_ok=True)
+    old = sorted(x for x in os.listdir(root) if os.path.isdir(os.path.join(root, x)))
+    for x in old[:-CONFIG["keep_runs"]]:
+        shutil.rmtree(os.path.join(root, x), ignore_errors=True)
+    return d
+
+
+def save(run_dir, name, data):
+    if not run_dir:
+        return
+    try:
+        mode = "wb" if isinstance(data, bytes) else "w"
+        with open(os.path.join(run_dir, name), mode) as f:
+            f.write(data)
+    except OSError:
+        pass
 
 
 # ----------------------------------------------------------------------------- main
@@ -135,10 +171,30 @@ def main():
         return 2
     png = args[0]
     t0 = time.time()
+    run = {"model": CONFIG["model"], "think": think, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    answer, reasoning = [], []
+    run_dir = new_run_dir(think)
+    try:
+        if run_dir:
+            shutil.copy(png, os.path.join(run_dir, "screenshot.png"))
+        return ask(png, think, t0, run, answer, reasoning, run_dir)
+    except Exception as e:
+        run["error"] = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        save(run_dir, "answer.md", "".join(answer))
+        if reasoning:
+            save(run_dir, "thinking.txt", "".join(reasoning))
+        save(run_dir, "run.json", json.dumps(run, indent=2))
 
+
+def ask(png, think, t0, run, answer, reasoning, run_dir):
     emit("status", "Reading screen…")
     ocr_text = run_ocr(png)
-    img_b64 = to_jpeg_b64(png)
+    jpg = to_jpeg(png)
+    img_b64 = base64.b64encode(jpg).decode()
+    save(run_dir, "ocr.txt", ocr_text)
+    save(run_dir, "sent.jpg", jpg)
 
     ensure_model()
 
@@ -173,6 +229,7 @@ def main():
             for c in json.loads(line[5:]).get("choices", []):
                 d = c.get("delta") or {}
                 if d.get("reasoning_content") or d.get("reasoning"):
+                    reasoning.append(d.get("reasoning_content") or d.get("reasoning"))
                     n_reason += 1
                     if time.time() - last_status > 0.5:
                         emit("status", f"Thinking… ({n_reason} tokens)")
@@ -180,9 +237,12 @@ def main():
                 if d.get("content"):
                     t_first = t_first or time.time()
                     n_chunks += 1
+                    answer.append(d["content"])
                     emit("delta", d["content"])
 
     total = time.time() - t0
+    run.update(total_s=round(total, 2), first_token_s=round((t_first or time.time()) - t0, 2),
+               thinking_tokens=n_reason)
     emit("done", f"{total:.1f}s · first token {((t_first or time.time()) - t0):.1f}s"
                  + (f" · {n_reason} thinking tokens" if think else ""))
     return 0
