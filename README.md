@@ -1,8 +1,10 @@
 # Snipper
 
-**Double-tap right ⌘ → your screen is read by a local AI → the answer appears in the bottom-right corner.**
+**Double-tap right ⌘ → AI reads your screen → the answer appears in the bottom-right corner.**
 
-Snipper takes a screenshot of the screen your mouse is on. It reads the text with Apple's on-device OCR and sends the screenshot plus the text to a vision model running in **LM Studio**. The answer streams into a small overlay. Everything runs on your Mac: no cloud, no API keys, and the screenshot is deleted after each run.
+Snipper takes a screenshot of the screen your mouse is on, reads the text with Apple's on-device OCR, and sends both to **Gemini**. If Gemini can't answer (no internet, no credits, rate limit, bad key), it switches to a vision model running on your Mac in **LM Studio**. The answer streams into a small overlay.
+
+> **Privacy:** with a Gemini key set, full screenshots go to Google. See [Privacy](#privacy) for how to keep everything on your Mac.
 
 It is tuned for **multiple-choice questions**, but also handles open questions, code, math and "what is this?" screens.
 
@@ -25,7 +27,8 @@ It is tuned for **multiple-choice questions**, but also handles open questions, 
 | Thing | Needs to be running? | Notes |
 |---|---|---|
 | **Hammerspoon** | **Yes, always** | It listens for the shortcut. Turn on *Launch Hammerspoon at login* and you never have to think about it. |
-| **LM Studio** | Installed, with the model downloaded | You **don't** need to open it. On each run the script checks the LM Studio server; if it's off, it runs `lms server start`, and if the model isn't loaded it loads it (the first answer then takes about 10–20 s longer). If that ever fails, open LM Studio once. |
+| **LM Studio** | Installed, with the model downloaded | Only used when Gemini can't answer, or in local-only mode. You **don't** need to open it: the script starts the server and loads the model when needed (about 10–20 s extra), and the model unloads after 15 idle minutes. If that ever fails, open LM Studio once. |
+| **Internet + Gemini key** | Optional | Without them, the local model answers. |
 | Any script / terminal | **No** | After the one-time `./install.sh`, you only press the shortcut. |
 
 ---
@@ -46,6 +49,13 @@ cd snipper-ocr
 ./install.sh --test
 ```
 
+To use Gemini, get a key from [Google AI Studio](https://aistudio.google.com/apikey), then:
+
+```bash
+cp .env.example .env     # put your key in GEMINI_API_KEY
+./install.sh             # makes .env readable only by you and turns on the git key checks
+```
+
 Then, **once**, in *System Settings → Privacy & Security*:
 
 1. **Accessibility** → enable **Hammerspoon** (needed to detect the key).
@@ -60,15 +70,54 @@ Then, **once**, in *System Settings → Privacy & Security*:
 
 | Action | What happens |
 |---|---|
-| **Double-tap right ⌘** | Fast answer, no thinking. About **5–8 s**. |
-| **Hold ⇧ + double-tap right ⌘** | **Thinking mode**: the model reasons before answering. About **20–40 s**, much better on trick questions. |
+| **Double-tap right ⌘** | Fast answer. About **5 s** with Gemini, **5–8 s** with the local model once loaded. |
+| **Hold ⇧ + double-tap right ⌘** | **Thinking mode** for tricky questions. About **7 s** with Gemini, **30–110 s** with the local model. |
 | Double-tap again while it is working | Cancel. |
 | **Esc** or **click the overlay** | Close the overlay. |
+| **Click the Gemini / Local chip** in the overlay | Switch local-only mode on or off. It is remembered after restarts. If Gemini is working at that moment, the request is stopped, but the screenshot may already have been sent. |
 
 Tips:
 - It captures **the display your mouse is on**, so move the mouse to the screen with the question.
 - The two taps must be quick (under 0.35 s apart, each under 0.25 s), with nothing else pressed. Normal ⌘C, ⌘V and similar shortcuts never trigger it.
-- Use **⇧ thinking mode** for "select all that apply", negations ("which is NOT…") and anything with a trap. In testing, fast mode fell for a trap option (`172.32.0.0/12` as a private range) and was unreliable on a detailed Cisco "choose three" question. Thinking mode got both right, but can take 30–110 s.
+- Use **⇧ thinking mode** for "select all that apply", negations ("which is NOT…") and anything with a trap, especially when the local model is answering: its fast mode fell for a trap option in testing.
+
+---
+
+## Gemini and the local fallback
+
+```mermaid
+flowchart TD
+    A[Screenshot + OCR] --> B{"Local-only mode, no key,<br/>or an API key visible on screen?"}
+    B -- yes --> L[Local model in LM Studio]
+    B -- no --> C{"Gemini in cooldown?"}
+    C -- yes --> L
+    C -- no --> G["Gemini<br/>3 s to connect"]
+    G -- answered --> O[Overlay]
+    G -- "failed, even mid-answer" --> R[Clear the overlay,<br/>record the cooldown] --> L
+    L --> O
+```
+
+There is no separate internet or credit check: Snipper tries Gemini and reacts to the error. The footer shows which model answered and why Gemini was skipped.
+
+| Problem | Gemini is skipped for |
+|---|---|
+| Offline, timeout, server error, declined screen | This request only |
+| Rate limit (429) | The delay Google asks for, or 60 s if it gives none |
+| Daily quota or credits used up (402 / 429) | 1 hour, or longer if Google asks |
+| Key rejected, or model not found | Until you reload Hammerspoon or edit `.env` |
+
+Each time Hammerspoon starts, Snipper checks that the key works and `GEMINI_MODEL` exists, and shows an alert if not. Run the same check by hand with `python3 snipper.py --check`.
+
+### How the key is protected
+
+- `.env` is git-ignored, and `install.sh` makes it readable only by you.
+- The app sends the key only in a request header, never in a URL or command line. It is removed from the overlay, errors and `runs/`.
+- Python's HTTP debug output, which would print headers, can't be turned on for the Gemini connection.
+- If OCR finds the key on your screen, that capture stays local and its picture isn't saved.
+- Git hooks (`.githooks/`) block commits and pushes that contain a `.env` file, a Google-style key, or your exact key. `--no-verify` skips them.
+- A Claude Code hook (`.claude/`) blocks Claude from opening `.env`. It matches text, so it stops ordinary access, not a deliberately disguised command.
+
+If a key ever leaks, delete it in Google AI Studio and create a new one.
 
 ---
 
@@ -85,7 +134,7 @@ flowchart LR
     end
 
     subgraph PY["snipper.py (started per request)"]
-        E["Ensure LM Studio<br/>server up + model loaded"]
+        E["Choose backend"]
         R["Downscale to 2048 px JPEG<br/>(sips)"]
         P["Build prompt<br/>image + OCR text"]
         ST["Stream answer"]
@@ -97,13 +146,20 @@ flowchart LR
         M["gemma-4-26b-a4b-qat<br/>vision model"]
     end
 
+    GEM["Gemini API<br/>(gemini.py)"]
+
     K --> S -->|PNG in /tmp| PY
     PY --> OCR -->|text lines| P
-    R --> P --> E --> M
+    R --> P --> E
+    E -->|default| GEM
+    E -->|fallback or local-only| M
+    GEM -->|streamed tokens| ST
     M -->|streamed tokens| ST -->|JSON lines on stdout| O
 ```
 
 ### One request, step by step
+
+This shows the local model. With Gemini, steps after the resize go to the Gemini API instead, and LM Studio isn't touched.
 
 ```mermaid
 sequenceDiagram
@@ -171,9 +227,11 @@ The prompt tells the model to trust OCR for characters and the image for layout.
 
 | `t` | `v` | Overlay effect |
 |---|---|---|
-| `status` | `"Reading screen…"`, `"Loading model…"`, `"Thinking… (312 tokens)"` | Header text |
+| `status` | `"Reading screen…"`, `"Asking Gemini…"`, `"Loading local model…"` | Header text |
+| `backend` | `gemini`, `local` or `local-forced` | Chip in the header |
+| `reset` | empty | Discards a half-finished Gemini answer |
 | `delta` | a chunk of answer text | Appended and rendered as markdown |
-| `done` | `"6.0s · first token 4.2s"` | Footer; status set to "Done" |
+| `done` | `"gemini-3.8-flash · 4.7s · first token 4.7s"` | Footer; status set to "Done" |
 | `error` | error message | Shown in red |
 
 When run from a terminal (or with `--pretty`), it prints plain readable text instead.
@@ -183,9 +241,16 @@ When run from a terminal (or with `--pretty`), it prints plain readable text ins
 ## Running pieces by hand
 
 ```bash
-# answer a screenshot from the terminal (no Hammerspoon needed)
+# check the Gemini key and model
+python3 snipper.py --check
+
+# run the tests (offline, fake keys)
+python3 -m unittest discover -s tests
+
+# answer a screenshot from
 python3 snipper.py examples/quiz.png
 python3 snipper.py examples/quiz.png --think
+python3 snipper.py examples/quiz.png --local
 
 # just the OCR
 ./bin/ocr examples/quiz.png
@@ -202,7 +267,9 @@ python3 snipper.py examples/quiz.png --think
 
 | What | Where | Default |
 |---|---|---|
-| Model, LM Studio URL, context, idle-unload time | `CONFIG` in `snipper.py` | `google/gemma-4-26b-a4b-qat`, `localhost:1234`, 16k context, unload after 3 h idle |
+| Gemini key, model, local-only | `GEMINI_API_KEY`, `GEMINI_MODEL`, `FORCE_LOCAL` in `.env` | `gemini-3.8-flash`; `FORCE_LOCAL=1` overrides the overlay chip |
+| Gemini timeouts and cooldowns | Constants at the top of `gemini.py` | 3 s to connect, 60 s rate limit, 1 h quota |
+| Local model, LM Studio URL, context, idle-unload time | `CONFIG` in `snipper.py` | `google/gemma-4-26b-a4b-qat`, `localhost:1234`, 16k context, unload after 15 min idle |
 | Image size / quality | `CONFIG["image_max_side"]`, `jpeg_quality` | 2048 px, 85 |
 | Answer length | `max_tokens`, `max_tokens_thinking` | 1200 / 6000 |
 | Answer format and rules | `SYSTEM_PROMPT` in `snipper.py` | MCQ format: **Q**, **Answer**, one-line reason. Gives exactly N options for "Choose N". Ignores answers already selected or marked on screen. |
@@ -213,7 +280,7 @@ python3 snipper.py examples/quiz.png --think
 
 Changes to `snipper.py` apply on the next shortcut press. Changes to `snipper.lua` need a Hammerspoon reload (menu-bar icon → *Reload Config*).
 
-### Choosing a model
+### Choosing a local model
 
 Snipper needs a model that accepts **images**. Some options you can download in LM Studio:
 
@@ -222,11 +289,15 @@ Snipper needs a model that accepts **images**. Some options you can download in 
 | **google/gemma-4-26b-a4b-qat** *(default)* | ~15 GB | fast (MoE, ~4B active) | ★★★★ | Best balance on a 24 GB Mac |
 | google/gemma-4-12b-qat | ~7 GB | fast | ★★★ | Use if you need RAM for other apps |
 | google/gemma-4-e4b | ~6.5 GB | fastest | ★★ | Simple questions only |
-| qwen/qwen3.8-27b | ~16 GB | slow (dense 27B) | ★★★★★ | Best reasoning; tight on 24 GB |
+| qwen/qwen3.8-27b | ~16 GB | slow (dense 27B) | ★★★ | Scored lower than gemma in testing (15/18 vs 18/18), and ran out of GPU memory on 2048 px images with 24 GB |
 
 Text-only models (Llama 3.1, Qwen3-8B, gpt-oss, …) **will not work** because they can't see the image. Change `CONFIG["model"]` to the LM Studio model key (`lms ls`).
 
-### Measured performance (M4 Pro, 24 GB, 4K screen, model already loaded)
+### Measured performance
+
+Gemini 3.8 Flash on `examples/quiz.png` (single runs): **4.7 s** fast, **7.4 s** thinking, both questions right each time.
+
+Local model (M4 Pro, 24 GB, 4K screen, already loaded):
 
 | Step | Time |
 |---|---|
@@ -246,7 +317,8 @@ Text-only models (Llama 3.1, Qwen3-8B, gpt-oss, …) **will not work** because t
 | "Screenshot failed" in the overlay | Grant **Screen & System Audio Recording** to Hammerspoon, then *Reload Config*. |
 | "Can't reach LM Studio" | Open LM Studio once, or run `~/.lmstudio/bin/lms server start`. |
 | "Model … is not downloaded" | `~/.lmstudio/bin/lms get google/gemma-4-26b-a4b-qat` |
-| First answer is slow | The model was being loaded. Later answers are fast until it unloads after 3 h idle. |
+| The footer says why Gemini was skipped | See the cooldown table above. `python3 snipper.py --check` tests the key and model. |
+| First local answer is slow | The model was being loaded. It unloads after 15 idle minutes. |
 | Wrong answer on a tricky question | Use **⇧ + double-tap** (thinking mode). |
 | Esc doesn't work in other apps | While the overlay is open, Snipper uses Esc to close it. Close the overlay first. |
 | Mac feels memory-starved | `lms unload --all`, or switch to `gemma-4-12b-qat`. |
@@ -286,7 +358,12 @@ The rest of your Hammerspoon config is left untouched. `install.sh` backs up `in
 ```
 snipper-ocr/
 ├── snipper.lua      Hammerspoon module: double-tap listener, screenshot, overlay (HTML/CSS/JS inline)
-├── snipper.py       Pipeline: OCR → downscale → LM Studio (auto start/load) → streamed JSON lines
+├── snipper.py       Pipeline: OCR → downscale → Gemini or LM Studio → streamed JSON lines
+├── gemini.py        Gemini client: settings from .env, cooldowns, key hiding
+├── .env.example     Template for .env (your key, git-ignored)
+├── .githooks/       Block commits and pushes that contain a key
+├── .claude/         Stops Claude Code from opening .env
+├── tests/           Offline tests
 ├── ocr.swift        Apple Vision OCR helper (source)
 ├── bin/ocr          Compiled OCR helper (built by install.sh, git-ignored)
 ├── install.sh       Build + hook into Hammerspoon + check LM Studio (+ --test)
@@ -299,6 +376,7 @@ snipper-ocr/
 
 ## Privacy
 
-- Nothing leaves your Mac. OCR runs on-device (Apple Vision), and the model runs in LM Studio on `localhost`.
+- **With a Gemini key set, each capture sends the full screenshot and its text to Google**, including anything else visible on that display. [Google's terms](https://ai.google.dev/gemini-api/terms) say free-tier content may be used to improve its products and read by human reviewers (outside the EEA, Switzerland and the UK). With billing enabled, it isn't used to improve products.
+- **To keep everything on your Mac,** set `FORCE_LOCAL=1` in `.env`, or click the chip in the overlay. The setting in `.env` is the one to use before your first capture.
 - **The last 20 runs (screenshots, OCR text, answers) are kept in `runs/`** for debugging. They stay on your Mac and are git-ignored. Set `CONFIG["keep_runs"] = 0` in `snipper.py` to store nothing, and delete `runs/` to clear the history.
 - `snipper.log` records only load status and when a double tap fired, never screen content or answers.

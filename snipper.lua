@@ -1,9 +1,10 @@
 --------------------------------------------------------------------------------
--- Snipper: double-tap RIGHT COMMAND -> screenshot -> local LLM -> answer overlay.
+-- Snipper: double-tap RIGHT COMMAND -> screenshot -> Gemini or local LLM -> answer overlay.
 --   double-tap right ⌘             fast answer (no thinking, ~5-8 s)
 --   hold ⇧ + double-tap right ⌘    thinking mode (slower, more accurate)
 --   double-tap while running       cancel
 --   Esc / click overlay            close
+--   click the Gemini/Local chip    switch local-only mode on or off
 -- Loaded from ~/.hammerspoon/init.lua via require("snipper").
 --------------------------------------------------------------------------------
 local M = {}
@@ -25,6 +26,8 @@ local CFG = {
 local SHIFT_CODES = { [56] = true, [60] = true }
 
 M.state = {}
+M.session = hs.host.uuid()                                    -- a rejected key stays off until this changes
+M.localOnly = hs.settings.get("snipper.localOnly") == true    -- the overlay toggle; survives restarts
 
 -- Debug log: snipper-ocr/snipper.log
 local LOG = DIR .. "snipper.log"
@@ -52,7 +55,11 @@ local HTML = [[
   #hdr.busy .dot { animation:pulse 1s infinite ease-in-out; }
   #hdr.think .dot { background:#c08bff; }
   #hdr.err .dot { background:#ff6b6b; }
-  #hdr .x { margin-left:auto; opacity:.6; }
+  #chip { margin-left:auto; padding:1px 8px; border-radius:9px; cursor:pointer; white-space:nowrap;
+    background:rgba(91,156,255,.18); color:#9cc3ff; }
+  #chip.local { background:rgba(110,200,140,.18); color:#9be0b3; }
+  #chip.locked { cursor:default; }
+  #hdr .x { opacity:.6; white-space:nowrap; }
   @keyframes pulse { 50% { opacity:.25; transform:scale(.7);} }
   #ans p { margin:0 0 8px; } #ans strong { color:#fff; }
   #ans code { background:rgba(255,255,255,.1); padding:1px 4px; border-radius:4px; font:12px ui-monospace,Menlo,monospace; }
@@ -64,7 +71,7 @@ local HTML = [[
   #foot { font-size:10.5px; color:#6f6f7a; margin-top:4px; }
 </style></head><body>
 <div id="card" onclick="post({type:'close'})">
-  <div id="hdr" class="busy"><span class="dot"></span><span id="status">Starting…</span><span class="x">esc ✕</span></div>
+  <div id="hdr" class="busy"><span class="dot"></span><span id="status">Starting…</span><span id="chip" onclick="event.stopPropagation();post({type:'toggle'})"></span><span class="x">esc ✕</span></div>
   <div id="ans"></div><div id="err"></div><div id="foot"></div>
 </div>
 <script>
@@ -97,6 +104,10 @@ function render(s){
   var h=document.getElementById('hdr');
   h.className=(s.busy?'busy ':'')+(s.think?'think ':'')+(s.error?'err':'');
   document.getElementById('status').textContent=s.status||'';
+  var c=document.getElementById('chip');
+  c.textContent=s.locked?'Local only (.env)':s.localOnly?'Local only':s.backend==='local'?'Local (fallback)':'Gemini';
+  c.className=(s.locked||s.localOnly||s.backend==='local'?'local ':'')+(s.locked?'locked':'');
+  c.title=s.locked?'FORCE_LOCAL is set in .env':s.localOnly?'Click to allow Gemini':'Click to never send screenshots to Gemini';
   document.getElementById('ans').innerHTML=md(s.answer||'');
   document.getElementById('err').textContent=s.error||'';
   document.getElementById('foot').textContent=s.footer||'';
@@ -134,6 +145,7 @@ function M.showOverlay()
   uc:setCallback(function(msg)
     local b = msg.body or {}
     if b.type == "close" then M.hideOverlay()
+    elseif b.type == "toggle" then M.toggleLocal()
     elseif b.type == "ready" then M.render()
     elseif b.type == "height" and M.wv then M.wv:frame(overlayFrame(b.h)) end
   end)
@@ -168,8 +180,28 @@ local function handleLine(line)
   if not ok or type(msg) ~= "table" then return end
   if msg.t == "status" then M.state.status = msg.v
   elseif msg.t == "delta" then M.state.answer = (M.state.answer or "") .. msg.v
+  elseif msg.t == "reset" then M.state.answer = ""
+  elseif msg.t == "backend" then
+    M.state.backend = msg.v == "gemini" and "gemini" or "local"
+    M.state.locked = msg.v == "local-forced"
   elseif msg.t == "done" then M.state.busy = false; M.state.status = "Done"; M.state.footer = msg.v
   elseif msg.t == "error" then M.state.busy = false; M.state.status = "Error"; M.state.error = msg.v
+  end
+  M.render()
+end
+
+-- Overlay chip: switch local-only mode. Turning it on stops a request that is using Gemini.
+function M.toggleLocal()
+  if M.state.locked then return end
+  M.localOnly = not M.localOnly
+  hs.settings.set("snipper.localOnly", M.localOnly)
+  M.state.localOnly = M.localOnly
+  if M.localOnly and M.state.busy and M.state.backend ~= "local" then
+    M.cancel()
+    M.state.busy = false
+    M.state.status = "Stopped. The next capture stays on this Mac."
+  elseif not M.state.busy then
+    M.state.status = M.localOnly and "Next capture: local only" or "Next capture: Gemini"
   end
   M.render()
 end
@@ -187,7 +219,7 @@ function M.trigger(think)
 
   hs.timer.doAfter(0.06, function()
     M.state = { busy = true, think = think, status = think and "Capturing (thinking mode)…" or "Capturing…",
-                answer = "", footer = "", error = nil }
+                answer = "", footer = "", error = nil, localOnly = M.localOnly }
     local img = M.screen:snapshot()
     M.showOverlay()
     if not img then
@@ -200,11 +232,13 @@ function M.trigger(think)
     M.tmpfile = os.tmpname() .. ".png"
     img:saveToFile(M.tmpfile)
 
-    local buf = ""
-    local args = { SCRIPT, M.tmpfile }
+    local buf, task = "", nil
+    local args = { SCRIPT, M.tmpfile, "--session=" .. M.session }
+    if M.localOnly then table.insert(args, "--local") end
     if think then table.insert(args, "--think") end
-    M.task = hs.task.new(PYTHON,
+    task = hs.task.new(PYTHON,
       function(code, out, err)  -- exit callback: flush leftovers
+        if M.task ~= task then return end  -- cancelled, and maybe already replaced by a new request
         if buf ~= "" then handleLine(buf); buf = "" end
         if code ~= 0 and not M.state.error and M.state.busy then
           M.state.busy, M.state.status = false, "Error"
@@ -215,6 +249,7 @@ function M.trigger(think)
         cleanup()
       end,
       function(_, out, _)  -- streaming callback
+        if M.task ~= task then return false end
         buf = buf .. (out or "")
         while true do
           local nl = buf:find("\n", 1, true)
@@ -225,7 +260,8 @@ function M.trigger(think)
         return true
       end,
       args)
-    M.task:start()
+    M.task = task
+    task:start()
   end)
 end
 
@@ -280,5 +316,19 @@ if not hs.screenRecordingState() then hs.screenRecordingState(true) end  -- prom
 
 log("loaded; accessibility=" .. tostring(hs.accessibilityState()) .. " screenRecording=" .. tostring(hs.screenRecordingState())
     .. " tapEnabled=" .. tostring(M.tap:isEnabled()) .. " python=" .. PYTHON)
+
+-- Startup check: does the Gemini key work, and does GEMINI_MODEL exist? Offline is not an error.
+local checkArgs = { SCRIPT, "--check", "--session=" .. M.session }
+if M.localOnly then table.insert(checkArgs, "--local") end
+M.check = hs.task.new(PYTHON, function(_, out, _)
+  for line in (out or ""):gmatch("[^\n]+") do
+    local ok, msg = pcall(hs.json.decode, line)
+    if ok and type(msg) == "table" then
+      log("check: " .. tostring(msg.v))
+      if msg.t == "error" then hs.alert.show("Snipper: " .. msg.v, 6) end
+    end
+  end
+end, checkArgs)
+M.check:start()
 
 return M

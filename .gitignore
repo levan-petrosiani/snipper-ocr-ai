@@ -3,3 +3,7 @@ snipper.log
 __pycache__/
 .DS_Store
 runs/
+.env
+.env.*
+!.env.example
+.snipper-state.json*

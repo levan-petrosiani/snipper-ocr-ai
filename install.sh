@@ -41,14 +41,31 @@ fi
 awk -v b="$BEGIN" -v e="$END" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$INIT" > "$INIT.tmp" && mv "$INIT.tmp" "$INIT"
 cat >> "$INIT" <<EOF
 $BEGIN
--- Snipper: double-tap right ⌘ → screenshot → local LLM answer (hold ⇧ for thinking mode)
+-- Snipper: double-tap right ⌘ → screenshot → Gemini or local LLM answer (hold ⇧ for thinking mode)
 package.path = package.path .. ";$DIR/?.lua"
 snipper = require("snipper")
 $END
 EOF
 ok "added Snipper to $INIT"
 
-# 4. LM Studio + model ---------------------------------------------------------------
+# 4. API key protection --------------------------------------------------------------
+if [[ -f "$DIR/.env" ]]; then
+  chmod 600 "$DIR/.env"
+  ok ".env is readable only by you"
+else
+  warn "no .env: only the local model will be used. For Gemini: cp .env.example .env, then add your key"
+fi
+if git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  HOOKS="$(git -C "$DIR" config core.hooksPath || true)"
+  if [[ -z "$HOOKS" || "$HOOKS" == ".githooks" ]]; then
+    git -C "$DIR" config core.hooksPath .githooks
+    ok "git hooks on: commits and pushes containing a key are blocked"
+  else
+    warn "git already uses hooks in $HOOKS, so the key checks in .githooks are NOT active"
+  fi
+fi
+
+# 5. LM Studio + model ---------------------------------------------------------------
 if [[ -x "$LMS" ]]; then
   ok "LM Studio CLI found"
   if "$LMS" ls --json 2>/dev/null | grep -q "\"modelKey\":\"$MODEL\""; then
@@ -60,7 +77,7 @@ else
   warn "LM Studio CLI not found. Install LM Studio (https://lmstudio.ai), open it once, then run this again."
 fi
 
-# 5. (Re)start Hammerspoon ------------------------------------------------------------
+# 6. (Re)start Hammerspoon ------------------------------------------------------------
 killall Hammerspoon 2>/dev/null || true
 sleep 1
 open -a Hammerspoon

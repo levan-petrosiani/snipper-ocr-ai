@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 "$(git rev-parse --show-toplevel)/.githooks/secret_guard.py" commit

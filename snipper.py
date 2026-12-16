@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Snipper: screenshot -> Apple Vision OCR -> local vision LLM (LM Studio) -> streamed answer.
+"""Snipper: screenshot -> Apple Vision OCR -> Gemini, or a local model in LM Studio -> streamed answer.
 
-Usage:  snipper.py <screenshot.png> [--think]
+Usage:  snipper.py <screenshot.png> [--think] [--local]
+        snipper.py --check      test the Gemini key and model
 
 When stdout is a terminal it prints the answer as plain text. Otherwise (when run by snipper.lua) it
 writes one JSON object per line to stdout:
   {"t": "status", "v": "..."}   progress message
   {"t": "delta",  "v": "..."}   answer text chunk
+  {"t": "backend","v": "..."}   who is answering: gemini | local | local-forced (FORCE_LOCAL in .env)
+  {"t": "reset",  "v": ""}      Gemini failed mid-answer: discard the text so far
   {"t": "done",   "v": "..."}   final stats line
   {"t": "error",  "v": "..."}   fatal error
 Stdlib only - no pip install needed.
@@ -22,13 +25,15 @@ import time
 import urllib.error
 import urllib.request
 
+import gemini
+
 # ----------------------------------------------------------------------------- config
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = {
     "base_url": "http://localhost:1234",
     "model": "google/gemma-4-26b-a4b-qat",
     "context_length": 16384,
-    "model_ttl_seconds": 3 * 3600,  # LM Studio unloads the model after this much idle time
+    "model_ttl_seconds": 15 * 60,   # loaded only when needed, unloaded after this much idle time
     "image_max_side": 2048,         # downscale before sending (4K is mostly wasted on the vision encoder)
     "jpeg_quality": 85,
     "max_tokens": 1200,
@@ -73,11 +78,16 @@ PRETTY = sys.stdout.isatty() or "--pretty" in sys.argv  # run from a terminal ->
 
 
 def emit(t, v):
+    v = gemini.redact(v)
     if PRETTY:
         if t == "delta":
             sys.stdout.write(v)
         elif t == "status":
             sys.stderr.write(f"\033[2m[{v}]\033[0m\n")
+        elif t == "reset":
+            sys.stdout.write("\n[Gemini failed, starting over]\n")
+        elif t == "backend":
+            pass
         elif t == "done":
             sys.stdout.write(f"\n\n\033[2m{v}\033[0m\n")
         else:
@@ -106,7 +116,7 @@ def ensure_model():
     if m is None:
         raise RuntimeError(f"Model {CONFIG['model']} is not downloaded in LM Studio")
     if m.get("state") != "loaded":
-        emit("status", "Loading model (first run, ~15 s)…")
+        emit("status", "Loading local model (~15 s)…")
         p = subprocess.run(
             [CONFIG["lms"], "load", CONFIG["model"], "--context-length", str(CONFIG["context_length"]),
              "--ttl", str(CONFIG["model_ttl_seconds"]), "-y"],
@@ -155,6 +165,8 @@ def save(run_dir, name, data):
     if not run_dir:
         return
     try:
+        if isinstance(data, str):
+            data = gemini.redact(data)
         mode = "wb" if isinstance(data, bytes) else "w"
         with open(os.path.join(run_dir, name), mode) as f:
             f.write(data)
@@ -162,46 +174,11 @@ def save(run_dir, name, data):
         pass
 
 
-# ----------------------------------------------------------------------------- main
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    think = "--think" in sys.argv
-    if not args or not os.path.exists(args[0]):
-        emit("error", "usage: snipper.py <screenshot.png> [--think]")
-        return 2
-    png = args[0]
-    t0 = time.time()
-    run = {"model": CONFIG["model"], "think": think, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
-    answer, reasoning = [], []
-    run_dir = new_run_dir(think)
-    try:
-        if run_dir:
-            shutil.copy(png, os.path.join(run_dir, "screenshot.png"))
-        return ask(png, think, t0, run, answer, reasoning, run_dir)
-    except Exception as e:
-        run["error"] = f"{type(e).__name__}: {e}"
-        raise
-    finally:
-        save(run_dir, "answer.md", "".join(answer))
-        if reasoning:
-            save(run_dir, "thinking.txt", "".join(reasoning))
-        save(run_dir, "run.json", json.dumps(run, indent=2))
-
-
-def ask(png, think, t0, run, answer, reasoning, run_dir):
-    emit("status", "Reading screen…")
-    ocr_text = run_ocr(png)
-    jpg = to_jpeg(png)
-    img_b64 = base64.b64encode(jpg).decode()
-    save(run_dir, "ocr.txt", ocr_text)
-    save(run_dir, "sent.jpg", jpg)
-
+# ----------------------------------------------------------------------------- backends
+def stream_local(user_text, img_b64, think):
+    """Yield ("text" | "thought", chunk) from the model in LM Studio."""
     ensure_model()
-
-    user_text = "Answer the question(s) on my screen."
-    if ocr_text:
-        user_text += "\n\nOCR text of the screen:\n<<<\n" + ocr_text[:12000] + "\n>>>"
-
+    emit("status", "Thinking hard…" if think else "Answering…")
     body = {
         "model": CONFIG["model"],
         "stream": True,
@@ -216,11 +193,8 @@ def ask(png, think, t0, run, answer, reasoning, run_dir):
             ]},
         ],
     }
-    emit("status", "Thinking hard…" if think else "Answering…")
-
     req = urllib.request.Request(CONFIG["base_url"] + "/v1/chat/completions",
                                  json.dumps(body).encode(), {"Content-Type": "application/json"})
-    t_first, n_reason, n_chunks, last_status = None, 0, 0, 0.0
     with urllib.request.urlopen(req, timeout=600) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
@@ -228,31 +202,143 @@ def ask(png, think, t0, run, answer, reasoning, run_dir):
                 continue
             for c in json.loads(line[5:]).get("choices", []):
                 d = c.get("delta") or {}
-                if d.get("reasoning_content") or d.get("reasoning"):
-                    reasoning.append(d.get("reasoning_content") or d.get("reasoning"))
-                    n_reason += 1
-                    if time.time() - last_status > 0.5:
-                        emit("status", f"Thinking… ({n_reason} tokens)")
-                        last_status = time.time()
+                thought = d.get("reasoning_content") or d.get("reasoning")
+                if thought:
+                    yield "thought", thought
                 if d.get("content"):
-                    t_first = t_first or time.time()
-                    n_chunks += 1
-                    answer.append(d["content"])
-                    emit("delta", d["content"])
+                    yield "text", d["content"]
 
-    total = time.time() - t0
-    run.update(total_s=round(total, 2), first_token_s=round((t_first or time.time()) - t0, 2),
-               thinking_tokens=n_reason)
-    emit("done", f"{total:.1f}s · first token {((t_first or time.time()) - t0):.1f}s"
-                 + (f" · {n_reason} thinking tokens" if think else ""))
+
+def consume(chunks, answer, reasoning):
+    """Show chunks as they arrive. Returns the time of the first answer text."""
+    t_first, last_status = None, 0.0
+    for kind, text in chunks:
+        if kind == "thought":
+            reasoning.append(text)
+            if time.time() - last_status > 0.5:
+                emit("status", "Thinking…")
+                last_status = time.time()
+        else:
+            t_first = t_first or time.time()
+            answer.append(text)
+            emit("delta", text)
+    return t_first
+
+
+# ----------------------------------------------------------------------------- main
+def option(name):
+    """Value of --name=value, or None."""
+    return next((a.split("=", 1)[1] for a in sys.argv if a.startswith(f"--{name}=")), None)
+
+
+def check():
+    """Startup check, run by snipper.lua when Hammerspoon loads: do the key and model work?"""
+    settings = gemini.Settings()
+    if settings.force_local or "--local" in sys.argv:
+        emit("done", "Local only: Gemini is off")
+    elif not settings.has_key:
+        emit("done", "No GEMINI_API_KEY in .env: using the local model")
+    else:
+        try:
+            gemini.check_model(settings)
+        except gemini.GeminiError as e:
+            gemini.record_failure(settings, option("session"), e)
+            emit("status" if e.kind == "network" else "error", f"{e}: using the local model")
+            return 1
+        gemini.clear_block(("key", "model"))
+        emit("done", f"Gemini ready: {settings.model}")
+    return 0
+
+
+def main():
+    if "--check" in sys.argv:
+        return check()
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    think = "--think" in sys.argv
+    if not args or not os.path.exists(args[0]):
+        emit("error", "usage: snipper.py <screenshot.png> [--think] [--local]  |  snipper.py --check")
+        return 2
+    png = args[0]
+    run = {"think": think, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    answer, reasoning = [], []
+    run_dir = new_run_dir(think)
+    try:
+        return ask(png, think, time.time(), run, answer, reasoning, run_dir)
+    except Exception as e:
+        run["error"] = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        save(run_dir, "answer.md", "".join(answer))
+        if reasoning:
+            save(run_dir, "thinking.txt", "".join(reasoning))
+        save(run_dir, "run.json", json.dumps(run, indent=2))
+
+
+def ask(png, think, t0, run, answer, reasoning, run_dir):
+    settings = gemini.Settings()
+    session = option("session")
+    emit("status", "Reading screen…")
+    raw_ocr = run_ocr(png)
+    ocr_text = gemini.redact(raw_ocr)
+    key_on_screen = ocr_text != raw_ocr
+    jpg = to_jpeg(png)
+    img_b64 = base64.b64encode(jpg).decode()
+    save(run_dir, "ocr.txt", ocr_text)
+    if run_dir and not key_on_screen:  # never store a picture of the key
+        shutil.copy(png, os.path.join(run_dir, "screenshot.png"))
+        save(run_dir, "sent.jpg", jpg)
+
+    user_text = "Answer the question(s) on my screen."
+    if ocr_text:
+        user_text += "\n\nOCR text of the screen:\n<<<\n" + ocr_text[:12000] + "\n>>>"
+
+    # Why Gemini is skipped, or None to use it. skip_note is shown in the overlay.
+    local_only = settings.force_local or "--local" in sys.argv
+    skip_note = None
+    if key_on_screen:
+        skip_note = "an API key is visible on screen"
+    elif not local_only and settings.has_key:
+        skip_note = gemini.blocked_reason(settings, session)
+    use_gemini = settings.has_key and not local_only and not skip_note
+
+    t_first = None
+    if use_gemini:
+        emit("backend", "gemini")
+        emit("status", "Asking Gemini (thinking)…" if think else "Asking Gemini…")
+        try:
+            t_first = consume(gemini.stream(settings, SYSTEM_PROMPT, user_text, img_b64, think), answer, reasoning)
+            gemini.clear_block()
+            run["backend"], run["model"] = "gemini", settings.model
+        except gemini.GeminiError as e:
+            gemini.record_failure(settings, session, e)
+            skip_note, use_gemini = str(e), False
+            answer.clear()
+            reasoning.clear()
+            emit("reset", "")
+    if not use_gemini:
+        emit("backend", "local-forced" if settings.force_local else "local")
+        run["backend"], run["model"] = "local", CONFIG["model"]
+        if skip_note:
+            run["gemini_skipped"] = skip_note
+            emit("status", f"{skip_note}: using the local model…")
+        try:
+            t_first = consume(stream_local(user_text, img_b64, think), answer, reasoning)
+        except Exception as e:
+            why = f"Can't reach LM Studio at {CONFIG['base_url']}: {e.reason}" \
+                if isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError) \
+                else f"Local model failed: {type(e).__name__}: {e}"
+            raise RuntimeError(why + (f"\nGemini was skipped: {skip_note}" if skip_note else "")) from None
+
+    total, first = time.time() - t0, (t_first or time.time()) - t0
+    run.update(total_s=round(total, 2), first_token_s=round(first, 2))
+    emit("done", f"{run['model'].split('/')[-1]} · {total:.1f}s · first token {first:.1f}s"
+                 + (f" · {skip_note}" if skip_note else ""))
     return 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except urllib.error.URLError as e:
-        emit("error", f"Can't reach LM Studio at {CONFIG['base_url']}: {e.reason}")
-    except Exception as e:  # surface everything in the overlay
-        emit("error", f"{type(e).__name__}: {e}")
+    except Exception as e:  # surface everything in the overlay; emit() hides the key
+        emit("error", str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")
     sys.exit(1)
