@@ -60,6 +60,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 RealConn = gemini._Conn
 
 
+Base_go = Handler._go
+
+
 class PlainConn(http.client.HTTPConnection):
     """Same debug lock as the real class, without TLS."""
     debuglevel = gemini._Conn.debuglevel
@@ -166,6 +169,20 @@ class Routing(Base):
                       b"data: {broken\n\n"]:
             Handler.reply = (200, {}, reply)
             self.assertEqual(self.run_app()[1], "LOCAL")
+
+    def test_recitation_retries_gemini_once(self):
+        replies = iter([(200, {}, sse(part("Answer: copied te"), {"candidates": [{"finishReason": "RECITATION"}]})), OK])
+        with mock.patch.object(Handler, "do_POST", lambda h: (setattr(Handler, "reply", next(replies)), Base_go(h))):
+            backend, answer, done = self.run_app()
+        self.assertEqual((backend, answer), ("gemini", "Answer: B"))
+        self.assertIn("shortened", done)
+        self.assertIn("own words", json.loads(Handler.seen[1][3])["contents"][0]["parts"][0]["text"])
+
+    def test_recitation_twice_goes_local(self):
+        Handler.reply = (200, {}, sse({"candidates": [{"finishReason": "RECITATION"}]}))
+        self.assertEqual(self.run_app()[1], "LOCAL")
+        self.assertEqual(len(Handler.seen), 2)
+        self.assertEqual(gemini._load_state(), {})  # no cooldown for this
 
     def test_offline_and_hanging_dns(self):
         with mock.patch.object(PlainConn, "connect", side_effect=socket.gaierror()):

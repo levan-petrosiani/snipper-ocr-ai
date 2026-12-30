@@ -42,7 +42,7 @@ def redact(text):
 
 
 class GeminiError(Exception):
-    """kind: network | server | rate | quota | key | model | request | blocked"""
+    """kind: network | server | rate | quota | key | model | request | blocked | recitation"""
 
     def __init__(self, kind, message, retry_after=None):
         super().__init__(redact(message))
@@ -311,6 +311,8 @@ def stream(settings, system, text, jpeg_b64, think):
         conn.close()
     if finish is None:
         raise GeminiError("network", "Gemini's answer was cut off")
+    if finish == "RECITATION":
+        raise GeminiError("recitation", "Gemini stopped a reply that copied published text")
     if finish == "MAX_TOKENS" and got_text:
         yield "text", "\n\n*(answer cut off: too long)*"
     elif finish != "STOP" or not got_text:

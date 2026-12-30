@@ -57,8 +57,11 @@ Format for each question (markdown, no preamble, no closing remarks):
 <one short sentence explaining why>
 
 Rules:
-- Multiple choice: give the option letter/number AND its text exactly as shown, e.g. "C - Network layer".
-  Only ever answer with options that literally appear on screen - never invent or rephrase an option.
+- Multiple choice: give the option letter/number and its text, e.g. "C - Network layer". If the option
+  text is longer than about 8 words, give only its first few words followed by "…".
+  Only ever answer with options that appear on screen - never invent an option.
+- Matching / drag-and-drop: one line per pair, "<item> → <its match in at most 8 words>".
+- Use your own words. Never copy long passages from the screen or from any source.
 - "Choose two" / "Choose three" / "Select N": give EXACTLY that many options, comma-separated -
   count them before answering.
 - "Select all" / checkboxes without a number: list every correct option, comma-separated.
@@ -73,6 +76,12 @@ Rules:
 - The OCR text is exact for characters but may have layout errors; use the image for layout, code
   formatting, diagrams and charts."""
 
+
+RECITATION_RETRY = """
+
+Your previous reply was stopped because it copied published text word for word. Answer again, as briefly as
+possible and entirely in your own words: options by letter (or first 3 words), matching pairs as
+"<item> → <2-5 word paraphrase>", and a reason of at most 10 words. Do not quote the screen."""
 
 PRETTY = sys.stdout.isatty() or "--pretty" in sys.argv  # run from a terminal -> human-readable output instead of JSON lines
 
@@ -305,16 +314,27 @@ def ask(png, think, t0, run, answer, reasoning, run_dir):
     if use_gemini:
         emit("backend", "gemini")
         emit("status", "Asking Gemini (thinking)…" if think else "Asking Gemini…")
-        try:
-            t_first = consume(gemini.stream(settings, SYSTEM_PROMPT, user_text, img_b64, think), answer, reasoning)
-            gemini.clear_block()
-            run["backend"], run["model"] = "gemini", settings.model
-        except gemini.GeminiError as e:
-            gemini.record_failure(settings, session, e)
-            skip_note, use_gemini = str(e), False
-            answer.clear()
-            reasoning.clear()
-            emit("reset", "")
+        prompt = user_text
+        for attempt in (1, 2):
+            try:
+                t_first = consume(gemini.stream(settings, SYSTEM_PROMPT, prompt, img_b64, think), answer, reasoning)
+                gemini.clear_block()
+                run["backend"], run["model"] = "gemini", settings.model
+                if attempt == 2:
+                    skip_note = run["note"] = "shortened: Gemini stopped a reply that copied published text"
+                break
+            except gemini.GeminiError as e:
+                answer.clear()
+                reasoning.clear()
+                emit("reset", "")
+                if e.kind == "recitation" and attempt == 1:
+                    # Gemini halts replies that copy published text word for word; ask for a brief answer instead.
+                    emit("status", "Gemini stopped a copied passage, asking for a shorter answer…")
+                    prompt = user_text + RECITATION_RETRY
+                    continue
+                gemini.record_failure(settings, session, e)
+                skip_note, use_gemini = str(e), False
+                break
     if not use_gemini:
         emit("backend", "local-forced" if settings.force_local else "local")
         run["backend"], run["model"] = "local", CONFIG["model"]
